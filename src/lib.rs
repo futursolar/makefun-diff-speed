@@ -7,8 +7,8 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 use core::arch::wasm32::*;
 
-const MAX_TEXT: usize = 1_572_864; // 1.5 MiB per input text
-const MAX_OUT: usize = 917_504;    // 896 KiB shared hot arena + output buffer
+const MAX_TEXT: usize = 1_441_792; // 1.375 MiB per input text
+const MAX_OUT: usize = 983_040;    // 960 KiB shared hot arena + output buffer
 const MAX_LINES: usize = 45000;
 const HT_SIZE: usize = 65536;
 const HT_MASK: usize = HT_SIZE - 1;
@@ -26,17 +26,6 @@ static mut ARENA: AlignedArena = AlignedArena([0; MAX_OUT]);
 
 static mut OLD_OFFS: [u32; MAX_LINES + 4] = [0; MAX_LINES + 4];
 static mut NEW_OFFS: [u32; MAX_LINES + 4] = [0; MAX_LINES + 4];
-
-static mut CALL_GEN: u16 = 1;
-static mut HT_STAMP: [u16; HT_SIZE] = [0; HT_SIZE];
-static mut HT_HASH: [u32; HT_SIZE] = [0; HT_SIZE];
-static mut HT_ID: [u16; HT_SIZE] = [0; HT_SIZE];
-
-static mut REP_OFF: [u32; MAX_LINES + 4] = [0; MAX_LINES + 4];
-static mut REP_LEN: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
-static mut OLD_CNT: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
-static mut NEW_CNT: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
-static mut NEW_POS1: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
 
 static mut OLD_ID: [u16; MAX_LINES + 8] = [0; MAX_LINES + 8];
 static mut NEW_ID: [u16; MAX_LINES + 8] = [0; MAX_LINES + 8];
@@ -527,24 +516,11 @@ unsafe fn solve_myers_segment(
     true
 }
 
-unsafe fn solve_all_segments(n_mid: usize, m_mid: usize, n_runs: &mut usize) -> bool {
+unsafe fn solve_all_segments(n_mid: usize, m_mid: usize, n_anc: usize, n_runs: &mut usize) -> bool {
     let old_id = &*(&raw const OLD_ID);
     let new_id = &*(&raw const NEW_ID);
-    let old_cnt = &*(&raw const OLD_CNT);
-    let new_cnt = &*(&raw const NEW_CNT);
-    let new_pos1 = &*(&raw const NEW_POS1);
-
-    let anc_x = &mut *(&raw mut ANC_X);
-    let anc_y = &mut *(&raw mut ANC_Y);
-    let mut n_anc = 0usize;
-    for i in 0..n_mid {
-        let id = old_id[i] as usize;
-        if id > 0 && old_cnt[id] == 1 && new_cnt[id] == 1 {
-            anc_x[n_anc] = i as u16;
-            anc_y[n_anc] = new_pos1[id];
-            n_anc += 1;
-        }
-    }
+    let anc_x = &*(&raw const ANC_X);
+    let anc_y = &*(&raw const ANC_Y);
 
     if n_anc == 0 {
         let u = small_gap_edits(&old_id[..n_mid], &new_id[..m_mid]);
@@ -734,23 +710,17 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
         run_cnt[n_runs] = n_mid as u16;
         n_runs += 1;
     } else {
-        CALL_GEN = CALL_GEN.wrapping_add(1);
-        if CALL_GEN == 0 {
-            let st = &mut *(&raw mut HT_STAMP);
-            for x in st.iter_mut() {
-                *x = 0;
-            }
-            CALL_GEN = 1;
-        }
-        let gen = CALL_GEN;
-        let ht_stamp = &mut *(&raw mut HT_STAMP);
-        let ht_hash = &mut *(&raw mut HT_HASH);
-        let ht_id = &mut *(&raw mut HT_ID);
-        let rep_off = &mut *(&raw mut REP_OFF);
-        let rep_len = &mut *(&raw mut REP_LEN);
-        let old_cnt = &mut *(&raw mut OLD_CNT);
-        let new_cnt = &mut *(&raw mut NEW_CNT);
-        let new_pos1 = &mut *(&raw mut NEW_POS1);
+        // Phase A: use hot ARENA for hash table + unique line counts (before LIS/Myers/Output touch ARENA)
+        let arena_ptr = (&raw mut ARENA.0) as *mut u8;
+        let ht_hash = core::slice::from_raw_parts_mut(arena_ptr as *mut u32, HT_SIZE);
+        let ht_id = core::slice::from_raw_parts_mut(arena_ptr.add(262144) as *mut u16, HT_SIZE);
+        let rep_off = core::slice::from_raw_parts_mut(arena_ptr.add(393216) as *mut u32, MAX_LINES + 4);
+        let rep_len = core::slice::from_raw_parts_mut(arena_ptr.add(573232) as *mut u16, MAX_LINES + 4);
+        let old_cnt = core::slice::from_raw_parts_mut(arena_ptr.add(663240) as *mut u16, MAX_LINES + 4);
+        let new_cnt = core::slice::from_raw_parts_mut(arena_ptr.add(753248) as *mut u16, MAX_LINES + 4);
+        let new_pos1 = core::slice::from_raw_parts_mut(arena_ptr.add(843256) as *mut u16, MAX_LINES + 4);
+        ht_id.fill(0);
+
         let old_id = &mut *(&raw mut OLD_ID);
         let new_id = &mut *(&raw mut NEW_ID);
 
@@ -767,12 +737,12 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
             let mut slot = (h as usize) & HT_MASK;
             let assigned: u16;
             loop {
-                if ht_stamp[slot] != gen {
+                let id0 = ht_id[slot];
+                if id0 == 0 {
                     num_unique += 1;
                     let id = num_unique as u16;
-                    ht_stamp[slot] = gen;
-                    ht_hash[slot] = h;
                     ht_id[slot] = id;
+                    ht_hash[slot] = h;
                     rep_off[num_unique] = s_off as u32;
                     rep_len[num_unique] = (e_off - s_off) as u16;
                     old_cnt[num_unique] = 1;
@@ -781,12 +751,12 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
                     break;
                 }
                 if ht_hash[slot] == h {
-                    let id = ht_id[slot] as usize;
+                    let id = id0 as usize;
                     let ro = rep_off[id] as usize;
                     let rl = rep_len[id] as usize;
                     if slice_eq(sl, &old_buf[ro..ro + rl]) {
                         old_cnt[id] = old_cnt[id].saturating_add(1);
-                        assigned = id as u16;
+                        assigned = id0;
                         break;
                     }
                 }
@@ -802,15 +772,19 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
             let h = hash_bytes(sl);
             let mut slot = (h as usize) & HT_MASK;
             let mut found = u16::MAX;
-            while ht_stamp[slot] == gen {
+            loop {
+                let id0 = ht_id[slot];
+                if id0 == 0 {
+                    break;
+                }
                 if ht_hash[slot] == h {
-                    let id = ht_id[slot] as usize;
+                    let id = id0 as usize;
                     let ro = rep_off[id] as usize;
                     let rl = rep_len[id] as usize;
                     if slice_eq(sl, &old_buf[ro..ro + rl]) {
                         new_cnt[id] = new_cnt[id].saturating_add(1);
                         new_pos1[id] = j as u16;
-                        found = id as u16;
+                        found = id0;
                         break;
                     }
                 }
@@ -819,10 +793,17 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
             new_id[j] = found;
         }
 
+        let anc_x = &mut *(&raw mut ANC_X);
+        let anc_y = &mut *(&raw mut ANC_Y);
+        let mut n_anc = 0usize;
         for i in 0..n_mid {
             let id = old_id[i] as usize;
             if new_cnt[id] == 0 {
                 old_id[i] = 0;
+            } else if old_cnt[id] == 1 && new_cnt[id] == 1 {
+                anc_x[n_anc] = i as u16;
+                anc_y[n_anc] = new_pos1[id];
+                n_anc += 1;
             }
         }
         for pad in 0..4 {
@@ -841,7 +822,7 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
             p_new[j] = p_new[j + 1] + (new_id[j] == u16::MAX) as u16;
         }
 
-        if !solve_all_segments(n_mid, m_mid, &mut n_runs) {
+        if !solve_all_segments(n_mid, m_mid, n_anc, &mut n_runs) {
             return u32::MAX;
         }
     }

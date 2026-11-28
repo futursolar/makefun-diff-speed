@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 
-const MAX_TEXT = 1_572_864;
-const MAX_OUT = 917_504;
+const MAX_TEXT = 1_441_792;
+const MAX_OUT = 983_040;
 const CONTEXT = 3;
 
 const wasmBytes = readFileSync(new URL('./diff.wasm', import.meta.url));
