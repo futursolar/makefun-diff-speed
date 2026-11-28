@@ -7,14 +7,15 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 use core::arch::wasm32::*;
 
-const MAX_TEXT: usize = 1_441_792; // 1.375 MiB per input text
-const MAX_OUT: usize = 983_040;    // 960 KiB shared hot arena + output buffer
-const MAX_LINES: usize = 45000;
+const MAX_TEXT: usize = 1_900_544; // 1.8125 MiB per input text (> 1.75 MiB, covers full LINES_MAX=40,000 CRLF tail)
+const MAX_OUT: usize = 1_835_008;  // 1.75 MiB shared hot arena + output patch buffer
+const MAX_LINES: usize = 50000;
 const HT_SIZE: usize = 65536;
 const HT_MASK: usize = HT_SIZE - 1;
-const MAX_EDITS: usize = 4096;
+const MAX_EDITS: usize = 8192;
 const V_OFFSET: isize = (MAX_EDITS + 4) as isize;
-const MAX_STATES: usize = 262_144;
+const ARENA_STATES: usize = 655_360;
+const EXT_STATES: usize = 3_145_728;
 const CONTEXT: usize = 3;
 
 #[repr(C, align(16))]
@@ -32,18 +33,28 @@ static mut NEW_ID: [u16; MAX_LINES + 8] = [0; MAX_LINES + 8];
 static mut P_OLD: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
 static mut P_NEW: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
 
+static mut UNIQ_OLD: [u32; (MAX_LINES + 35) / 32] = [0; (MAX_LINES + 35) / 32];
+static mut OLD_LAST_NEW1: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut NEW_LAST_OLD1: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut SEG_SEEN_N: [u16; MAX_LINES + 8] = [0; MAX_LINES + 8];
+static mut SEG_SEEN_O: [u16; MAX_LINES + 8] = [0; MAX_LINES + 8];
+static mut LOC_PO: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut LOC_PN: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut SEG_GEN: u16 = 1;
+static mut EXT_TRACE_BASE: usize = 0;
+
 static mut ANC_X: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
 static mut ANC_Y: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
 static mut LIS_SEQ: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
 
-static mut RUN_KIND: [u8; 16384] = [0; 16384];
-static mut RUN_CNT: [u16; 16384] = [0; 16384];
+static mut RUN_KIND: [u8; 32768] = [0; 32768];
+static mut RUN_CNT: [u16; 32768] = [0; 32768];
 
-static mut CHG_O: [u16; 8192] = [0; 8192];
-static mut CHG_P: [u16; 8192] = [0; 8192];
-static mut CHG_DELS: [u16; 8192] = [0; 8192];
-static mut CHG_INS: [u16; 8192] = [0; 8192];
-static mut HUNK_START: [u16; 8192] = [0; 8192];
+static mut CHG_O: [u16; 16384] = [0; 16384];
+static mut CHG_P: [u16; 16384] = [0; 16384];
+static mut CHG_DELS: [u16; 16384] = [0; 16384];
+static mut CHG_INS: [u16; 16384] = [0; 16384];
+static mut HUNK_START: [u16; 16384] = [0; 16384];
 
 #[no_mangle]
 pub unsafe extern "C" fn get_old_ptr() -> *mut u8 {
@@ -228,11 +239,11 @@ fn small_gap_edits(a: &[u16], b: &[u16]) -> usize {
         return n + m;
     }
     let max_d = n + m;
-    if max_d <= 6 || max_d > 96 {
+    if max_d > 256 {
         return max_d;
     }
     let off = (max_d + 2) as isize;
-    let mut v = [-1i16; 204];
+    let mut v = [-1i16; 520];
     let mut x0 = 0usize;
     while x0 < n && x0 < m && a[x0] == b[x0] {
         x0 += 1;
@@ -278,7 +289,7 @@ fn push_run(run_kind: &mut [u8], run_cnt: &mut [u16], n_runs: &mut usize, kind: 
         run_cnt[*n_runs - 1] = run_cnt[*n_runs - 1].saturating_add(cnt);
         return true;
     }
-    if *n_runs >= 16380 {
+    if *n_runs >= 32764 {
         return false;
     }
     run_kind[*n_runs] = kind;
@@ -297,8 +308,8 @@ unsafe fn solve_myers_segment(
 ) -> bool {
     let old_id = &*(&raw const OLD_ID);
     let new_id = &*(&raw const NEW_ID);
-    let p_old = &*(&raw const P_OLD);
-    let p_new = &*(&raw const P_NEW);
+    let seg_seen_n = &mut *(&raw mut SEG_SEEN_N);
+    let seg_seen_o = &mut *(&raw mut SEG_SEEN_O);
     let run_kind = &mut *(&raw mut RUN_KIND);
     let run_cnt = &mut *(&raw mut RUN_CNT);
 
@@ -330,18 +341,22 @@ unsafe fn solve_myers_segment(
         return false;
     }
 
-    // Partition shared ARENA (655,360 bytes) with 16-byte alignment:
-    // [0 .. 33024]:       v: [i32; 8256]
-    // [33024 .. 49472]:   d_k_min: [i32; 4112]
-    // [49472 .. 65920]:   d_state_off: [u32; 4112]
-    // [65920 .. 98688]:   trace_del: [u32; 8192]
-    // [98688 .. 622976]:  trace_x: [u16; 262144]
+    // Partition shared ARENA (1,835,008 bytes) with 16-byte alignment:
+    // [0 .. 65600]:         v: [i32; 16400]
+    // [65600 .. 98432]:     d_k_min: [i32; 8208]
+    // [98432 .. 131264]:    d_state_off: [u32; 8208]
+    // [131264 .. 213184]:   trace_del: [u32; 20480]  (655,360 states)
+    // [213184 .. 1523904]:  trace_x: [u16; 655360]
+    // Overflow (> 655,360 states) dynamically grows WASM memory once on demand (zero cold pages otherwise).
     let arena_ptr = (&raw mut ARENA.0) as *mut u8;
-    let v = core::slice::from_raw_parts_mut(arena_ptr as *mut i32, 8256);
-    let d_k_min = core::slice::from_raw_parts_mut(arena_ptr.add(33024) as *mut i32, 4112);
-    let d_state_off = core::slice::from_raw_parts_mut(arena_ptr.add(49472) as *mut u32, 4112);
-    let trace_del = core::slice::from_raw_parts_mut(arena_ptr.add(65920) as *mut u32, 8192);
-    let trace_x = core::slice::from_raw_parts_mut(arena_ptr.add(98688) as *mut u16, MAX_STATES);
+    let v = core::slice::from_raw_parts_mut(arena_ptr as *mut i32, 16400);
+    let d_k_min = core::slice::from_raw_parts_mut(arena_ptr.add(65600) as *mut i32, 8208);
+    let d_state_off = core::slice::from_raw_parts_mut(arena_ptr.add(98432) as *mut u32, 8208);
+    let mut trace_del_ptr = arena_ptr.add(131264) as *mut u32;
+    let mut trace_x_ptr = arena_ptr.add(213184) as *mut u16;
+    let mut trace_cap = ARENA_STATES;
+    let loc_po = &mut *(&raw mut LOC_PO);
+    let loc_pn = &mut *(&raw mut LOC_PN);
 
     v[V_OFFSET as usize] = 0;
     let mut prev_k_min: isize = 0;
@@ -351,18 +366,69 @@ unsafe fn solve_myers_segment(
     let mut final_d: usize = 0;
     let mut final_k: isize = 0;
 
+    // Compute exact segment-local dead suffix counts for tight admissible A* pruning!
+    SEG_GEN = SEG_GEN.wrapping_add(1);
+    if SEG_GEN == 0 {
+        seg_seen_n.fill(0);
+        seg_seen_o.fill(0);
+        SEG_GEN = 1;
+    }
+    let gen = SEG_GEN;
+    for j in sb_n..n_end {
+        let id = new_id[j];
+        if id != u16::MAX {
+            seg_seen_n[id as usize] = gen;
+        }
+    }
+    for i in sb_o..o_end {
+        let id = old_id[i];
+        if id != 0 {
+            seg_seen_o[id as usize] = gen;
+        }
+    }
+    loc_po[sn] = 0;
+    for x in (0..sn).rev() {
+        let id = old_id[sb_o + x];
+        let dead = id == 0 || seg_seen_n[id as usize] != gen;
+        loc_po[x] = loc_po[x + 1] + (dead as u16);
+    }
+    loc_pn[sm] = 0;
+    for y in (0..sm).rev() {
+        let id = new_id[sb_n + y];
+        let dead = id == u16::MAX || seg_seen_o[id as usize] != gen;
+        loc_pn[y] = loc_pn[y + 1] + (dead as u16);
+    }
+
     let old_ptr = old_id.as_ptr().add(sb_o);
     let new_ptr = new_id.as_ptr().add(sb_n);
-    let po_end = p_old[o_end] as isize;
-    let pn_end = p_new[n_end] as isize;
+    let parity_target = (sn + sm) & 1;
 
     'search: for d in 1..=cap_d {
         let search_k_min = prev_k_min - 1;
         let search_k_max = prev_k_max + 1;
         let num_k = (((search_k_max - search_k_min) >> 1) + 1) as usize;
         let aligned_k = (num_k + 31) & !31;
-        if state_cursor + aligned_k > MAX_STATES {
-            return false;
+        if state_cursor + aligned_k > trace_cap {
+            if trace_cap == ARENA_STATES {
+                if EXT_TRACE_BASE == 0 {
+                    // 102 pages = 6,684,672 bytes: [0..393216] trace_del (98,304 u32s), [393216..6684672] trace_x (3,145,728 u16s)
+                    let cur_pages = memory_size(0);
+                    if memory_grow(0, 102) == usize::MAX {
+                        return false;
+                    }
+                    EXT_TRACE_BASE = cur_pages * 65536;
+                }
+                let new_del_ptr = EXT_TRACE_BASE as *mut u32;
+                let new_x_ptr = (EXT_TRACE_BASE + 393216) as *mut u16;
+                core::ptr::copy_nonoverlapping(trace_del_ptr, new_del_ptr, state_cursor >> 5);
+                core::ptr::copy_nonoverlapping(trace_x_ptr, new_x_ptr, state_cursor);
+                trace_del_ptr = new_del_ptr;
+                trace_x_ptr = new_x_ptr;
+                trace_cap = EXT_STATES;
+            }
+            if state_cursor + aligned_k > trace_cap {
+                return false;
+            }
         }
 
         d_k_min[d] = search_k_min as i32;
@@ -370,7 +436,7 @@ unsafe fn solve_myers_segment(
         let word_start = state_cursor >> 5;
         let word_cnt = aligned_k >> 5;
         for w in 0..word_cnt {
-            trace_del[word_start + w] = 0;
+            *trace_del_ptr.add(word_start + w) = 0;
         }
 
         let mut next_k_min = isize::MAX;
@@ -402,19 +468,22 @@ unsafe fn solve_myers_segment(
                 let start_x = (if took_del { del_x } else { ins_x }) as usize;
                 let start_y = (start_x as isize - k) as usize;
 
-                let po = (p_old[sb_o + start_x] as isize) - po_end;
-                let pn = (p_new[sb_n + start_y] as isize) - pn_end;
+                let po = loc_po[start_x] as isize;
+                let pn = loc_pn[start_y] as isize;
                 let mo = (sn - start_x) as isize - po;
                 let mn = (sm - start_y) as isize - pn;
-                let h = (po + pn + (mo - mn).abs()) as usize;
+                let mut h = (po + pn + (mo - mn).abs()) as usize;
+                if ((d + h) & 1) != parity_target {
+                    h += 1;
+                }
 
                 if d + h > cap_d {
                     v[(V_OFFSET + k) as usize] = -1;
                 } else {
                     let sidx = state_cursor + step_idx;
-                    trace_x[sidx] = start_x as u16;
+                    *trace_x_ptr.add(sidx) = start_x as u16;
                     if took_del {
-                        trace_del[sidx >> 5] |= 1u32 << (sidx & 31);
+                        *trace_del_ptr.add(sidx >> 5) |= 1u32 << (sidx & 31);
                     }
 
                     let mut x = start_x;
@@ -467,7 +536,7 @@ unsafe fn solve_myers_segment(
     }
 
     let rev_base = *n_runs + 2;
-    if rev_base + final_d * 2 + 4 >= 16384 {
+    if rev_base + final_d * 2 + 4 >= 32768 {
         return false;
     }
     let mut cur = rev_base;
@@ -475,8 +544,8 @@ unsafe fn solve_myers_segment(
     let mut cur_k = final_k;
     for d in (1..=final_d).rev() {
         let s_idx = (d_state_off[d] as usize) + (((cur_k - d_k_min[d] as isize) >> 1) as usize);
-        let start_x = trace_x[s_idx] as usize;
-        let took_del = ((trace_del[s_idx >> 5] >> (s_idx & 31)) & 1) != 0;
+        let start_x = (*trace_x_ptr.add(s_idx)) as usize;
+        let took_del = (((*trace_del_ptr.add(s_idx >> 5)) >> (s_idx & 31)) & 1) != 0;
         let snake = cur_x - start_x;
         if snake > 0 {
             run_kind[cur] = 0;
@@ -559,6 +628,14 @@ unsafe fn solve_all_segments(n_mid: usize, m_mid: usize, n_anc: usize, n_runs: &
         cur = prev[cur as usize];
     }
 
+    let p_old = &*(&raw const P_OLD);
+    let p_new = &*(&raw const P_NEW);
+    let uniq_old = &*(&raw const UNIQ_OLD);
+    let old_last_new1 = &*(&raw const OLD_LAST_NEW1);
+    let new_last_old1 = &*(&raw const NEW_LAST_OLD1);
+
+    let is_uniq_old = |idx: usize| -> bool { ((uniq_old[idx >> 5] >> (idx & 31)) & 1) != 0 };
+
     let mut seg_ox = 0usize;
     let mut seg_oy = 0usize;
     let mut seg_u = 0usize;
@@ -576,6 +653,7 @@ unsafe fn solve_all_segments(n_mid: usize, m_mid: usize, n_anc: usize, n_runs: &
             continue;
         }
 
+        // Expand into maximal equal snake [sx..sx+w, sy..sy+w] (allowing interior blank/brace lines)
         let mut sx = ox;
         let mut sy = oy;
         while sx > gap_px && sy > gap_py && old_id[sx - 1] == new_id[sy - 1] {
@@ -587,46 +665,169 @@ unsafe fn solve_all_segments(n_mid: usize, m_mid: usize, n_anc: usize, n_runs: &
             w += 1;
         }
 
-        if w >= 42 {
-            let mut uniq = 0usize;
-            let mut k_scan = k;
-            while k_scan < lis_len {
-                let ai = seq[k_scan] as usize;
-                let ax = anc_x[ai] as usize;
-                let ay = anc_y[ai] as usize;
-                if ax >= sx + w || ay >= sy + w {
-                    break;
+        let gap_u = if sx > gap_px || sy > gap_py {
+            small_gap_edits(&old_id[gap_px..sx], &new_id[gap_py..sy])
+        } else {
+            0
+        };
+        let cand_u = seg_u + gap_u;
+
+        // Provably Exact Midpoint Snake-Domination Theorem:
+        // Split Snake = [sx..sx+w, sy..sy+w] at (mx, my) = (sx + half, sy + half).
+        // Let uniq_1 = count of 1-to-1 globally unique lines in S_1 = [sx..mx],
+        // and uniq_2 = count of 1-to-1 globally unique lines in S_2 = [mx..sx+w].
+        // 1) Any path bypassing S_1 above makes <= (n1 - po1 + r_1) + L_after(mx,my) matches vs
+        //    M_11 + (uniq_1 + r_1) + L_after(mx,my) through S_1; r_1 cancels, so uniq_1 > (n1 - po1) - M_11
+        //    strictly rules out Bypass-Above (and uniq_1 > (m1 - pn1) - M_11 rules out Bypass-Below).
+        //    Also bounded by cross-occurrences cross_o / cross_n of S_1 + Left into Right(mx,my).
+        // 2) Once an optimal greedy Myers path hits ANY 1-to-1 unique diagonal edge in S_1, stepping off
+        //    before (mx, my) and bypassing S_2 loses uniq_2 >= 4 matches (>= 8 edits), so greedy Myers
+        //    unconditionally slides straight through (mx, my) to (sx + w, sy + w).
+        if cand_u > 0 && w >= 6 {
+            let mut uniq_2 = 0usize;
+            let mut split_off = w;
+            while split_off > 0 && uniq_2 < 2 {
+                split_off -= 1;
+                if is_uniq_old(sx + split_off) {
+                    uniq_2 += 1;
                 }
-                if ax >= sx && ay >= sy && ax - sx == ay - sy {
-                    uniq += 1;
-                }
-                k_scan += 1;
             }
-            if uniq >= 34 {
-                if sx > gap_px || sy > gap_py {
-                    seg_u += small_gap_edits(&old_id[gap_px..sx], &new_id[gap_py..sy]);
+            let mx = sx + split_off;
+            let my = sy + split_off;
+            let mut uniq_1 = 0usize;
+            for t in sx..mx {
+                if is_uniq_old(t) {
+                    uniq_1 += 1;
                 }
-                let half = w >> 1;
-                let mid_x = sx + half;
-                let mid_y = sy + half;
-                if !solve_myers_segment(seg_ox, mid_x, seg_oy, mid_y, seg_u, n_runs) {
-                    return false;
+            }
+
+            if uniq_1 >= 2 && uniq_2 >= 2 {
+                let r_1 = split_off - uniq_1;
+                let n1 = sx - seg_ox;
+                let m1 = sy - seg_oy;
+                let m11 = (n1 + m1 - cand_u) >> 1;
+                let po1 = (p_old[seg_ox] - p_old[sx]) as usize;
+                let pn1 = (p_new[seg_oy] - p_new[sy]) as usize;
+                let ub_above = (n1 - po1) - m11;
+                let ub_below = (m1 - pn1) - m11;
+
+                let ok_above = if uniq_1 > ub_above {
+                    true
+                } else if uniq_1 <= r_1 {
+                    false
+                } else {
+                    // Exact LCS super-additivity suffix scan over x0 in [seg_ox..sx)
+                    let thresh_n = my as u16;
+                    let lim_o = (uniq_1 - r_1) as isize;
+                    let mut max_ex = 0isize;
+                    let mut c_cross = 0isize;
+                    let mut u_lis = 0isize;
+                    let mut cur_y0 = sy;
+                    let mut r_ptr = k;
+                    while r_ptr > 0 && (anc_x[seq[r_ptr - 1] as usize] as usize) >= sx {
+                        r_ptr -= 1;
+                    }
+                    let mut x0 = sx;
+                    while x0 > seg_ox {
+                        x0 -= 1;
+                        if old_last_new1[x0] > thresh_n {
+                            c_cross += 1;
+                        }
+                        if r_ptr > 0 {
+                            let ai = seq[r_ptr - 1] as usize;
+                            let ax = anc_x[ai] as usize;
+                            let ay = anc_y[ai] as usize;
+                            if ax == x0 && ax >= seg_ox && ay >= seg_oy && ay < sy {
+                                r_ptr -= 1;
+                                u_lis += 1;
+                                cur_y0 = ay;
+                            }
+                        }
+                        let ex = if u_lis == 0 {
+                            c_cross
+                        } else {
+                            let pn_tail = (p_new[cur_y0] - p_new[sy]) as isize;
+                            ((sy - cur_y0) as isize) - pn_tail + c_cross - 2 * u_lis
+                        };
+                        if ex > max_ex {
+                            max_ex = ex;
+                            if max_ex >= lim_o {
+                                break;
+                            }
+                        }
+                    }
+                    max_ex < lim_o
+                };
+
+                let ok_below = if ok_above {
+                    if uniq_1 > ub_below {
+                        true
+                    } else if uniq_1 <= r_1 {
+                        false
+                    } else {
+                        let thresh_o = mx as u16;
+                        let lim_n = (uniq_1 - r_1) as isize;
+                        let mut max_ex = 0isize;
+                        let mut c_cross = 0isize;
+                        let mut u_lis = 0isize;
+                        let mut cur_x0 = sx;
+                        let mut r_ptr = k;
+                        while r_ptr > 0 && (anc_y[seq[r_ptr - 1] as usize] as usize) >= sy {
+                            r_ptr -= 1;
+                        }
+                        let mut y0 = sy;
+                        while y0 > seg_oy {
+                            y0 -= 1;
+                            if new_last_old1[y0] > thresh_o {
+                                c_cross += 1;
+                            }
+                            if r_ptr > 0 {
+                                let ai = seq[r_ptr - 1] as usize;
+                                let ax = anc_x[ai] as usize;
+                                let ay = anc_y[ai] as usize;
+                                if ay == y0 && ay >= seg_oy && ax >= seg_ox && ax < sx {
+                                    r_ptr -= 1;
+                                    u_lis += 1;
+                                    cur_x0 = ax;
+                                }
+                            }
+                            let ex = if u_lis == 0 {
+                                c_cross
+                            } else {
+                                let po_tail = (p_old[cur_x0] - p_old[sx]) as isize;
+                                ((sx - cur_x0) as isize) - po_tail + c_cross - 2 * u_lis
+                            };
+                            if ex > max_ex {
+                                max_ex = ex;
+                                if max_ex >= lim_n {
+                                    break;
+                                }
+                            }
+                        }
+                        max_ex < lim_n
+                    }
+                } else {
+                    false
+                };
+
+                if ok_above && ok_below {
+                    if !solve_myers_segment(seg_ox, mx, seg_oy, my, cand_u, n_runs) {
+                        return false;
+                    }
+                    seg_ox = mx;
+                    seg_oy = my;
+                    seg_u = 0;
+                    gap_px = sx + w;
+                    gap_py = sy + w;
+                    k += 1;
+                    continue;
                 }
-                seg_ox = mid_x;
-                seg_oy = mid_y;
-                seg_u = 0;
-                gap_px = sx + w;
-                gap_py = sy + w;
-                k = k_scan;
-                continue;
             }
         }
 
-        if ox > gap_px || oy > gap_py {
-            seg_u += small_gap_edits(&old_id[gap_px..ox], &new_id[gap_py..oy]);
-        }
-        gap_px = ox + 1;
-        gap_py = oy + 1;
+        seg_u = cand_u;
+        gap_px = sx + w;
+        gap_py = sy + w;
         k += 1;
     }
 
@@ -710,15 +911,16 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
         run_cnt[n_runs] = n_mid as u16;
         n_runs += 1;
     } else {
-        // Phase A: use hot ARENA for hash table + unique line counts (before LIS/Myers/Output touch ARENA)
+        // Phase A: use hot ARENA for hash table + unique line counts & last occurrence positions
         let arena_ptr = (&raw mut ARENA.0) as *mut u8;
         let ht_hash = core::slice::from_raw_parts_mut(arena_ptr as *mut u32, HT_SIZE);
         let ht_id = core::slice::from_raw_parts_mut(arena_ptr.add(262144) as *mut u16, HT_SIZE);
         let rep_off = core::slice::from_raw_parts_mut(arena_ptr.add(393216) as *mut u32, MAX_LINES + 4);
-        let rep_len = core::slice::from_raw_parts_mut(arena_ptr.add(573232) as *mut u16, MAX_LINES + 4);
-        let old_cnt = core::slice::from_raw_parts_mut(arena_ptr.add(663240) as *mut u16, MAX_LINES + 4);
-        let new_cnt = core::slice::from_raw_parts_mut(arena_ptr.add(753248) as *mut u16, MAX_LINES + 4);
-        let new_pos1 = core::slice::from_raw_parts_mut(arena_ptr.add(843256) as *mut u16, MAX_LINES + 4);
+        let rep_len = core::slice::from_raw_parts_mut(arena_ptr.add(593232) as *mut u16, MAX_LINES + 4);
+        let old_cnt = core::slice::from_raw_parts_mut(arena_ptr.add(693240) as *mut u16, MAX_LINES + 4);
+        let new_cnt = core::slice::from_raw_parts_mut(arena_ptr.add(793248) as *mut u16, MAX_LINES + 4);
+        let last_old_by_id = core::slice::from_raw_parts_mut(arena_ptr.add(893256) as *mut u16, MAX_LINES + 4);
+        let last_new_by_id = core::slice::from_raw_parts_mut(arena_ptr.add(993264) as *mut u16, MAX_LINES + 4);
         ht_id.fill(0);
 
         let old_id = &mut *(&raw mut OLD_ID);
@@ -747,6 +949,7 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
                     rep_len[num_unique] = (e_off - s_off) as u16;
                     old_cnt[num_unique] = 1;
                     new_cnt[num_unique] = 0;
+                    last_old_by_id[num_unique] = i as u16;
                     assigned = id;
                     break;
                 }
@@ -756,6 +959,7 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
                     let rl = rep_len[id] as usize;
                     if slice_eq(sl, &old_buf[ro..ro + rl]) {
                         old_cnt[id] = old_cnt[id].saturating_add(1);
+                        last_old_by_id[id] = i as u16;
                         assigned = id0;
                         break;
                     }
@@ -783,7 +987,7 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
                     let rl = rep_len[id] as usize;
                     if slice_eq(sl, &old_buf[ro..ro + rl]) {
                         new_cnt[id] = new_cnt[id].saturating_add(1);
-                        new_pos1[id] = j as u16;
+                        last_new_by_id[id] = j as u16;
                         found = id0;
                         break;
                     }
@@ -795,16 +999,37 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
 
         let anc_x = &mut *(&raw mut ANC_X);
         let anc_y = &mut *(&raw mut ANC_Y);
+        let uniq_old = &mut *(&raw mut UNIQ_OLD);
+        let old_last_new1 = &mut *(&raw mut OLD_LAST_NEW1);
+        let new_last_old1 = &mut *(&raw mut NEW_LAST_OLD1);
+        let uniq_words = (n_mid + 31) >> 5;
+        for w in 0..uniq_words {
+            uniq_old[w] = 0;
+        }
+
         let mut n_anc = 0usize;
         for i in 0..n_mid {
             let id = old_id[i] as usize;
             if new_cnt[id] == 0 {
                 old_id[i] = 0;
-            } else if old_cnt[id] == 1 && new_cnt[id] == 1 {
-                anc_x[n_anc] = i as u16;
-                anc_y[n_anc] = new_pos1[id];
-                n_anc += 1;
+                old_last_new1[i] = 0;
+            } else {
+                old_last_new1[i] = last_new_by_id[id] + 1;
+                if old_cnt[id] == 1 && new_cnt[id] == 1 {
+                    uniq_old[i >> 5] |= 1u32 << (i & 31);
+                    anc_x[n_anc] = i as u16;
+                    anc_y[n_anc] = last_new_by_id[id];
+                    n_anc += 1;
+                }
             }
+        }
+        for j in 0..m_mid {
+            let fid = new_id[j];
+            new_last_old1[j] = if fid == u16::MAX {
+                0
+            } else {
+                last_old_by_id[fid as usize] + 1
+            };
         }
         for pad in 0..4 {
             old_id[n_mid + pad] = 0;
@@ -853,7 +1078,7 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
             || (chg_o[n_chg - 1] as usize) + (chg_dels[n_chg - 1] as usize) != o
             || (chg_p[n_chg - 1] as usize) + (chg_ins[n_chg - 1] as usize) != p
         {
-            if n_chg >= 8190 {
+            if n_chg >= 16380 {
                 return u32::MAX;
             }
             chg_o[n_chg] = o as u16;

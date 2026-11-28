@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 
-const MAX_TEXT = 1_441_792;
-const MAX_OUT = 983_040;
+const MAX_TEXT = 1_900_544;
+const MAX_OUT = 1_835_008;
 const CONTEXT = 3;
 
 const wasmBytes = readFileSync(new URL('./diff.wasm', import.meta.url));
@@ -11,10 +11,19 @@ const wasm = wasmInstance.exports;
 const oldPtr = wasm.get_old_ptr();
 const newPtr = wasm.get_new_ptr();
 const outPtr = wasm.get_out_ptr();
-const memBuf = wasm.memory.buffer;
-const oldView = Buffer.from(memBuf, oldPtr, MAX_TEXT);
-const newView = Buffer.from(memBuf, newPtr, MAX_TEXT);
-const outView = Buffer.from(memBuf, outPtr, MAX_OUT);
+let memBuf = wasm.memory.buffer;
+let oldView = Buffer.from(memBuf, oldPtr, MAX_TEXT);
+let newView = Buffer.from(memBuf, newPtr, MAX_TEXT);
+let outView = Buffer.from(memBuf, outPtr, MAX_OUT);
+
+function syncViews() {
+  if (wasm.memory.buffer !== memBuf) {
+    memBuf = wasm.memory.buffer;
+    oldView = Buffer.from(memBuf, oldPtr, MAX_TEXT);
+    newView = Buffer.from(memBuf, newPtr, MAX_TEXT);
+    outView = Buffer.from(memBuf, outPtr, MAX_OUT);
+  }
+}
 
 function tokenizeJs(text) {
   const parts = text.split('\n');
@@ -29,7 +38,7 @@ function writtenJs(op, line) {
   return line.endsWith('\n') ? `${op}${line}` : `${op}${line}\n%\n`;
 }
 
-// Exact fallback for arbitrary UTF-16 strings (including lone surrogates or > 4 MiB inputs)
+// Exact fallback for arbitrary UTF-16 strings (including lone surrogates or > 2 MiB UTF-8 inputs)
 function diffFallbackJs(oldStr, newStr) {
   const a = tokenizeJs(oldStr);
   const b = tokenizeJs(newStr);
@@ -194,11 +203,13 @@ export function run(input) {
     oldStr.isWellFormed() &&
     newStr.isWellFormed()
   ) {
+    syncViews();
     const wOld = oldLen > 0 ? oldView.utf8Write(oldStr, 0, MAX_TEXT) : 0;
     const wNew = newLen > 0 ? newView.utf8Write(newStr, 0, MAX_TEXT) : 0;
     if (wOld <= MAX_TEXT - 4 && wNew <= MAX_TEXT - 4) {
       const outLen = wasm.diff_ascii(wOld, wNew) >>> 0;
       if (outLen !== 0xffffffff) {
+        syncViews();
         return wOld === oldLen && wNew === newLen
           ? outView.latin1Slice(0, outLen)
           : outView.utf8Slice(0, outLen);
