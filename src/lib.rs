@@ -7,64 +7,54 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 use core::arch::wasm32::*;
 
-const MAX_TEXT: usize = 2_621_440; // 2.5 MiB
-const MAX_OUT: usize = 3_670_016;  // 3.5 MiB
-const MAX_LINES: usize = 52000;
-const HT_SIZE: usize = 65536; // 2^16
+const MAX_TEXT: usize = 1_572_864; // 1.5 MiB per input text
+const MAX_OUT: usize = 917_504;    // 896 KiB shared hot arena + output buffer
+const MAX_LINES: usize = 45000;
+const HT_SIZE: usize = 65536;
 const HT_MASK: usize = HT_SIZE - 1;
-const MAX_EDITS: usize = 16384;
+const MAX_EDITS: usize = 4096;
 const V_OFFSET: isize = (MAX_EDITS + 4) as isize;
-const V_LEN: usize = 2 * MAX_EDITS + 16;
-const MAX_STATES: usize = 1_572_864; // 1.5M states -> 3 MB u16
+const MAX_STATES: usize = 262_144;
 const CONTEXT: usize = 3;
+
+#[repr(C, align(16))]
+struct AlignedArena([u8; MAX_OUT]);
 
 static mut OLD_BUF: [u8; MAX_TEXT] = [0; MAX_TEXT];
 static mut NEW_BUF: [u8; MAX_TEXT] = [0; MAX_TEXT];
-static mut OUT_BUF: [u8; MAX_OUT] = [0; MAX_OUT];
+static mut ARENA: AlignedArena = AlignedArena([0; MAX_OUT]);
 
-static mut OLD_OFFS: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut NEW_OFFS: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
+static mut OLD_OFFS: [u32; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut NEW_OFFS: [u32; MAX_LINES + 4] = [0; MAX_LINES + 4];
 
-static mut CALL_GEN: u32 = 1;
-static mut HT_STAMP: [u32; HT_SIZE] = [0; HT_SIZE];
+static mut CALL_GEN: u16 = 1;
+static mut HT_STAMP: [u16; HT_SIZE] = [0; HT_SIZE];
 static mut HT_HASH: [u32; HT_SIZE] = [0; HT_SIZE];
-static mut HT_ID: [u32; HT_SIZE] = [0; HT_SIZE];
+static mut HT_ID: [u16; HT_SIZE] = [0; HT_SIZE];
 
-static mut REP_OFF: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut REP_LEN: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut OLD_CNT: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut NEW_CNT: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut NEW_POS1: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
+static mut REP_OFF: [u32; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut REP_LEN: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut OLD_CNT: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut NEW_CNT: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut NEW_POS1: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
 
-static mut OLD_ID: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut NEW_ID: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut P_OLD: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut P_NEW: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
+static mut OLD_ID: [u16; MAX_LINES + 8] = [0; MAX_LINES + 8];
+static mut NEW_ID: [u16; MAX_LINES + 8] = [0; MAX_LINES + 8];
+static mut P_OLD: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut P_NEW: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
 
-// LIS scratch
-static mut ANC_X: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut ANC_Y: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut LIS_TAIL_IDX: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut LIS_PREV: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
-static mut LIS_SEQ: [u32; MAX_LINES + 2] = [0; MAX_LINES + 2];
+static mut ANC_X: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut ANC_Y: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
+static mut LIS_SEQ: [u16; MAX_LINES + 4] = [0; MAX_LINES + 4];
 
-// Myers search + exact traceback
-static mut V_ARR: [i32; V_LEN] = [0; V_LEN];
-static mut D_K_MIN: [i32; MAX_EDITS + 2] = [0; MAX_EDITS + 2];
-static mut D_STATE_OFF: [u32; MAX_EDITS + 2] = [0; MAX_EDITS + 2];
-static mut TRACE_X: [u16; MAX_STATES] = [0; MAX_STATES];
-static mut TRACE_DEL: [u32; MAX_STATES / 32] = [0; MAX_STATES / 32];
+static mut RUN_KIND: [u8; 16384] = [0; 16384];
+static mut RUN_CNT: [u16; 16384] = [0; 16384];
 
-// Backtrack runs & hunks
-// Run kind: 0 = KEEP, 1 = DELETE, 2 = INSERT
-static mut RUN_KIND: [u8; MAX_EDITS * 2 + 8] = [0; MAX_EDITS * 2 + 8];
-static mut RUN_CNT: [u32; MAX_EDITS * 2 + 8] = [0; MAX_EDITS * 2 + 8];
-
-static mut CHG_O: [u32; MAX_EDITS + 4] = [0; MAX_EDITS + 4];
-static mut CHG_P: [u32; MAX_EDITS + 4] = [0; MAX_EDITS + 4];
-static mut CHG_DELS: [u32; MAX_EDITS + 4] = [0; MAX_EDITS + 4];
-static mut CHG_INS: [u32; MAX_EDITS + 4] = [0; MAX_EDITS + 4];
-static mut HUNK_START: [u32; MAX_EDITS + 4] = [0; MAX_EDITS + 4];
+static mut CHG_O: [u16; 8192] = [0; 8192];
+static mut CHG_P: [u16; 8192] = [0; 8192];
+static mut CHG_DELS: [u16; 8192] = [0; 8192];
+static mut CHG_INS: [u16; 8192] = [0; 8192];
+static mut HUNK_START: [u16; 8192] = [0; 8192];
 
 #[no_mangle]
 pub unsafe extern "C" fn get_old_ptr() -> *mut u8 {
@@ -78,7 +68,7 @@ pub unsafe extern "C" fn get_new_ptr() -> *mut u8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn get_out_ptr() -> *mut u8 {
-    &raw mut OUT_BUF as *mut u8
+    (&raw mut ARENA.0) as *mut u8
 }
 
 #[inline(always)]
@@ -104,12 +94,6 @@ fn slice_eq(a: &[u8], b: &[u8]) -> bool {
                 return false;
             }
             i += 8;
-        }
-        while i + 4 <= n {
-            if (pa.add(i) as *const u32).read_unaligned() != (pb.add(i) as *const u32).read_unaligned() {
-                return false;
-            }
-            i += 4;
         }
         while i < n {
             if *pa.add(i) != *pb.add(i) {
@@ -153,7 +137,6 @@ fn hash_bytes(s: &[u8]) -> u32 {
     (h as u32) | 1
 }
 
-// SIMD128 newline tokenizer matching makefun-diff's exact `tokenize()`
 fn tokenize_simd(buf: &[u8], offs: &mut [u32]) -> usize {
     offs[0] = 0;
     let len = buf.len();
@@ -237,8 +220,7 @@ fn write_patch_line(out: &mut [u8], mut at: usize, op: u8, line: &[u8]) -> usize
     at
 }
 
-// Fast exact edit count on tiny gap `a.len() + b.len() <= 96`
-fn small_gap_edits(a: &[u32], b: &[u32]) -> usize {
+fn small_gap_edits(a: &[u16], b: &[u16]) -> usize {
     let mut p = 0usize;
     let na = a.len();
     let nb = b.len();
@@ -257,10 +239,7 @@ fn small_gap_edits(a: &[u32], b: &[u32]) -> usize {
         return n + m;
     }
     let max_d = n + m;
-    if max_d <= 6 {
-        return max_d;
-    }
-    if max_d > 96 {
+    if max_d <= 6 || max_d > 96 {
         return max_d;
     }
     let off = (max_d + 2) as isize;
@@ -302,20 +281,23 @@ fn small_gap_edits(a: &[u32], b: &[u32]) -> usize {
 }
 
 #[inline(always)]
-fn push_run(run_kind: &mut [u8], run_cnt: &mut [u32], n_runs: &mut usize, kind: u8, cnt: u32) {
+fn push_run(run_kind: &mut [u8], run_cnt: &mut [u16], n_runs: &mut usize, kind: u8, cnt: u16) -> bool {
     if cnt == 0 {
-        return;
+        return true;
     }
     if *n_runs > 0 && run_kind[*n_runs - 1] == kind {
-        run_cnt[*n_runs - 1] += cnt;
-    } else {
-        run_kind[*n_runs] = kind;
-        run_cnt[*n_runs] = cnt;
-        *n_runs += 1;
+        run_cnt[*n_runs - 1] = run_cnt[*n_runs - 1].saturating_add(cnt);
+        return true;
     }
+    if *n_runs >= 16380 {
+        return false;
+    }
+    run_kind[*n_runs] = kind;
+    run_cnt[*n_runs] = cnt;
+    *n_runs += 1;
+    true
 }
 
-// Solve one exact Myers segment [o_base..o_end] vs [n_base..n_end] with h_pure bound <= u_bound
 unsafe fn solve_myers_segment(
     o_base: usize,
     o_end: usize,
@@ -338,8 +320,8 @@ unsafe fn solve_myers_segment(
         sb_n += 1;
     }
     let seg_pre = sb_o - o_base;
-    if seg_pre > 0 {
-        push_run(run_kind, run_cnt, n_runs, 0, seg_pre as u32);
+    if seg_pre > 0 && !push_run(run_kind, run_cnt, n_runs, 0, seg_pre as u16) {
+        return false;
     }
 
     let sn = o_end - sb_o;
@@ -348,12 +330,10 @@ unsafe fn solve_myers_segment(
         return true;
     }
     if sn == 0 {
-        push_run(run_kind, run_cnt, n_runs, 2, sm as u32);
-        return true;
+        return push_run(run_kind, run_cnt, n_runs, 2, sm as u16);
     }
     if sm == 0 {
-        push_run(run_kind, run_cnt, n_runs, 1, sn as u32);
-        return true;
+        return push_run(run_kind, run_cnt, n_runs, 1, sn as u16);
     }
 
     let cap_d = core::cmp::min(u_bound, sn + sm);
@@ -361,11 +341,18 @@ unsafe fn solve_myers_segment(
         return false;
     }
 
-    let v = &mut *(&raw mut V_ARR);
-    let d_k_min = &mut *(&raw mut D_K_MIN);
-    let d_state_off = &mut *(&raw mut D_STATE_OFF);
-    let trace_x = &mut *(&raw mut TRACE_X);
-    let trace_del = &mut *(&raw mut TRACE_DEL);
+    // Partition shared ARENA (655,360 bytes) with 16-byte alignment:
+    // [0 .. 33024]:       v: [i32; 8256]
+    // [33024 .. 49472]:   d_k_min: [i32; 4112]
+    // [49472 .. 65920]:   d_state_off: [u32; 4112]
+    // [65920 .. 98688]:   trace_del: [u32; 8192]
+    // [98688 .. 622976]:  trace_x: [u16; 262144]
+    let arena_ptr = (&raw mut ARENA.0) as *mut u8;
+    let v = core::slice::from_raw_parts_mut(arena_ptr as *mut i32, 8256);
+    let d_k_min = core::slice::from_raw_parts_mut(arena_ptr.add(33024) as *mut i32, 4112);
+    let d_state_off = core::slice::from_raw_parts_mut(arena_ptr.add(49472) as *mut u32, 4112);
+    let trace_del = core::slice::from_raw_parts_mut(arena_ptr.add(65920) as *mut u32, 8192);
+    let trace_x = core::slice::from_raw_parts_mut(arena_ptr.add(98688) as *mut u16, MAX_STATES);
 
     v[V_OFFSET as usize] = 0;
     let mut prev_k_min: isize = 0;
@@ -443,14 +430,15 @@ unsafe fn solve_myers_segment(
 
                     let mut x = start_x;
                     let mut y = start_y;
-                    while x + 2 <= sn && y + 2 <= sm {
+                    // 4 lines per u64 load!
+                    while x + 4 <= sn && y + 4 <= sm {
                         let wa = (old_ptr.add(x) as *const u64).read_unaligned();
                         let wb = (new_ptr.add(y) as *const u64).read_unaligned();
                         if wa != wb {
                             break;
                         }
-                        x += 2;
-                        y += 2;
+                        x += 4;
+                        y += 4;
                     }
                     while x < sn && y < sm && *old_ptr.add(x) == *new_ptr.add(y) {
                         x += 1;
@@ -489,95 +477,56 @@ unsafe fn solve_myers_segment(
         return false;
     }
 
-    let mut tmp_kind = [0u8; 8192];
-    let mut tmp_cnt = [0u32; 8192];
-    let use_heap = final_d * 2 + 4 >= 8192;
-    if use_heap {
-        // Fallback into tail of RUN_KIND/RUN_CNT
-        let rev_base = *n_runs + 2;
-        let mut cur = rev_base;
-        let mut cur_x = sn;
-        let mut cur_k = final_k;
-        for d in (1..=final_d).rev() {
-            let s_idx = (d_state_off[d] as usize) + (((cur_k - d_k_min[d] as isize) >> 1) as usize);
-            let start_x = trace_x[s_idx] as usize;
-            let took_del = ((trace_del[s_idx >> 5] >> (s_idx & 31)) & 1) != 0;
-            let snake = cur_x - start_x;
-            if snake > 0 {
-                run_kind[cur] = 0;
-                run_cnt[cur] = snake as u32;
-                cur += 1;
-            }
-            let kind = if took_del { 1u8 } else { 2u8 };
-            if cur > rev_base && run_kind[cur - 1] == kind {
-                run_cnt[cur - 1] += 1;
-            } else {
-                run_kind[cur] = kind;
-                run_cnt[cur] = 1;
-                cur += 1;
-            }
-            if took_del {
-                cur_x = start_x - 1;
-                cur_k -= 1;
-            } else {
-                cur_x = start_x;
-                cur_k += 1;
-            }
-        }
-        if cur_x > 0 {
+    let rev_base = *n_runs + 2;
+    if rev_base + final_d * 2 + 4 >= 16384 {
+        return false;
+    }
+    let mut cur = rev_base;
+    let mut cur_x = sn;
+    let mut cur_k = final_k;
+    for d in (1..=final_d).rev() {
+        let s_idx = (d_state_off[d] as usize) + (((cur_k - d_k_min[d] as isize) >> 1) as usize);
+        let start_x = trace_x[s_idx] as usize;
+        let took_del = ((trace_del[s_idx >> 5] >> (s_idx & 31)) & 1) != 0;
+        let snake = cur_x - start_x;
+        if snake > 0 {
             run_kind[cur] = 0;
-            run_cnt[cur] = cur_x as u32;
+            run_cnt[cur] = snake as u16;
             cur += 1;
         }
-        for idx in (rev_base..cur).rev() {
-            let knd = run_kind[idx];
-            let cnt = run_cnt[idx];
-            push_run(run_kind, run_cnt, n_runs, knd, cnt);
+        let kind = if took_del { 1u8 } else { 2u8 };
+        if cur > rev_base && run_kind[cur - 1] == kind {
+            run_cnt[cur - 1] += 1;
+        } else {
+            run_kind[cur] = kind;
+            run_cnt[cur] = 1;
+            cur += 1;
         }
-    } else {
-        let mut nt = 0usize;
-        let mut cur_x = sn;
-        let mut cur_k = final_k;
-        for d in (1..=final_d).rev() {
-            let s_idx = (d_state_off[d] as usize) + (((cur_k - d_k_min[d] as isize) >> 1) as usize);
-            let start_x = trace_x[s_idx] as usize;
-            let took_del = ((trace_del[s_idx >> 5] >> (s_idx & 31)) & 1) != 0;
-            let snake = cur_x - start_x;
-            if snake > 0 {
-                tmp_kind[nt] = 0;
-                tmp_cnt[nt] = snake as u32;
-                nt += 1;
-            }
-            let kind = if took_del { 1u8 } else { 2u8 };
-            if nt > 0 && tmp_kind[nt - 1] == kind {
-                tmp_cnt[nt - 1] += 1;
-            } else {
-                tmp_kind[nt] = kind;
-                tmp_cnt[nt] = 1;
-                nt += 1;
-            }
-            if took_del {
-                cur_x = start_x - 1;
-                cur_k -= 1;
-            } else {
-                cur_x = start_x;
-                cur_k += 1;
-            }
-        }
-        if cur_x > 0 {
-            tmp_kind[nt] = 0;
-            tmp_cnt[nt] = cur_x as u32;
-            nt += 1;
-        }
-        for idx in (0..nt).rev() {
-            push_run(run_kind, run_cnt, n_runs, tmp_kind[idx], tmp_cnt[idx]);
+        if took_del {
+            cur_x = start_x - 1;
+            cur_k -= 1;
+        } else {
+            cur_x = start_x;
+            cur_k += 1;
         }
     }
-
+    if cur_x > 0 {
+        run_kind[cur] = 0;
+        run_cnt[cur] = cur_x as u16;
+        cur += 1;
+    }
+    run_kind[rev_base..cur].reverse();
+    run_cnt[rev_base..cur].reverse();
+    for idx in rev_base..cur {
+        let knd = run_kind[idx];
+        let cnt = run_cnt[idx];
+        if !push_run(run_kind, run_cnt, n_runs, knd, cnt) {
+            return false;
+        }
+    }
     true
 }
 
-// Partition (0..n_mid, 0..m_mid) at interior midpoints of unbroken LIS unique-line snakes (w >= 44, uniq >= 36)
 unsafe fn solve_all_segments(n_mid: usize, m_mid: usize, n_runs: &mut usize) -> bool {
     let old_id = &*(&raw const OLD_ID);
     let new_id = &*(&raw const NEW_ID);
@@ -591,7 +540,7 @@ unsafe fn solve_all_segments(n_mid: usize, m_mid: usize, n_runs: &mut usize) -> 
     for i in 0..n_mid {
         let id = old_id[i] as usize;
         if id > 0 && old_cnt[id] == 1 && new_cnt[id] == 1 {
-            anc_x[n_anc] = i as u32;
+            anc_x[n_anc] = i as u16;
             anc_y[n_anc] = new_pos1[id];
             n_anc += 1;
         }
@@ -602,8 +551,10 @@ unsafe fn solve_all_segments(n_mid: usize, m_mid: usize, n_runs: &mut usize) -> 
         return solve_myers_segment(0, n_mid, 0, m_mid, u, n_runs);
     }
 
-    let tail_idx = &mut *(&raw mut LIS_TAIL_IDX);
-    let prev = &mut *(&raw mut LIS_PREV);
+    // Use ARENA temporarily for LIS tail_idx & prev before solve_myers_segment uses ARENA!
+    let arena_ptr = (&raw mut ARENA.0) as *mut u16;
+    let tail_idx = core::slice::from_raw_parts_mut(arena_ptr, MAX_LINES + 4);
+    let prev = core::slice::from_raw_parts_mut(arena_ptr.add(MAX_LINES + 4), MAX_LINES + 4);
     let seq = &mut *(&raw mut LIS_SEQ);
     let mut lis_len = 0usize;
 
@@ -619,8 +570,8 @@ unsafe fn solve_all_segments(n_mid: usize, m_mid: usize, n_runs: &mut usize) -> 
                 hi = mid;
             }
         }
-        prev[a] = if lo > 0 { tail_idx[lo - 1] } else { u32::MAX };
-        tail_idx[lo] = a as u32;
+        prev[a] = if lo > 0 { tail_idx[lo - 1] } else { u16::MAX };
+        tail_idx[lo] = a as u16;
         if lo == lis_len {
             lis_len += 1;
         }
@@ -649,7 +600,6 @@ unsafe fn solve_all_segments(n_mid: usize, m_mid: usize, n_runs: &mut usize) -> 
             continue;
         }
 
-        // Check if this starts a long unbroken snake of >= 44 identical lines & >= 36 unique LIS lines
         let mut sx = ox;
         let mut sy = oy;
         while sx > gap_px && sy > gap_py && old_id[sx - 1] == new_id[sy - 1] {
@@ -710,7 +660,6 @@ unsafe fn solve_all_segments(n_mid: usize, m_mid: usize, n_runs: &mut usize) -> 
     solve_myers_segment(seg_ox, n_mid, seg_oy, m_mid, seg_u, n_runs)
 }
 
-// Returns u32::MAX if limits exceeded (caller falls back to JS), else byte length in OUT_BUF
 #[no_mangle]
 pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
     if old_len > MAX_TEXT || new_len > MAX_TEXT {
@@ -752,10 +701,8 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
     let n_mid = n - prefix - suffix;
     let m_mid = m - prefix - suffix;
 
-    let out = core::slice::from_raw_parts_mut(&raw mut OUT_BUF as *mut u8, MAX_OUT);
-
-    // Fast path: identical texts
     if n_mid == 0 && m_mid == 0 {
+        let out = core::slice::from_raw_parts_mut((&raw mut ARENA.0) as *mut u8, MAX_OUT);
         let hdr = b"makefun-diff/1 old=";
         out[..hdr.len()].copy_from_slice(hdr);
         let mut at = hdr.len();
@@ -774,20 +721,19 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
 
     if prefix > 0 {
         run_kind[n_runs] = 0;
-        run_cnt[n_runs] = prefix as u32;
+        run_cnt[n_runs] = prefix as u16;
         n_runs += 1;
     }
 
     if n_mid == 0 {
-        run_kind[n_runs] = 2; // INSERT
-        run_cnt[n_runs] = m_mid as u32;
+        run_kind[n_runs] = 2;
+        run_cnt[n_runs] = m_mid as u16;
         n_runs += 1;
     } else if m_mid == 0 {
-        run_kind[n_runs] = 1; // DELETE
-        run_cnt[n_runs] = n_mid as u32;
+        run_kind[n_runs] = 1;
+        run_cnt[n_runs] = n_mid as u16;
         n_runs += 1;
     } else {
-        // Integerize middle lines with generation-stamped hash table
         CALL_GEN = CALL_GEN.wrapping_add(1);
         if CALL_GEN == 0 {
             let st = &mut *(&raw mut HT_STAMP);
@@ -813,19 +759,22 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
         for i in 0..n_mid {
             let s_off = old_offs[prefix + i] as usize;
             let e_off = old_offs[prefix + i + 1] as usize;
+            if e_off - s_off > u16::MAX as usize {
+                return u32::MAX;
+            }
             let sl = &old_buf[s_off..e_off];
             let h = hash_bytes(sl);
             let mut slot = (h as usize) & HT_MASK;
-            let assigned: u32;
+            let assigned: u16;
             loop {
                 if ht_stamp[slot] != gen {
                     num_unique += 1;
-                    let id = num_unique as u32;
+                    let id = num_unique as u16;
                     ht_stamp[slot] = gen;
                     ht_hash[slot] = h;
                     ht_id[slot] = id;
                     rep_off[num_unique] = s_off as u32;
-                    rep_len[num_unique] = (e_off - s_off) as u32;
+                    rep_len[num_unique] = (e_off - s_off) as u16;
                     old_cnt[num_unique] = 1;
                     new_cnt[num_unique] = 0;
                     assigned = id;
@@ -836,8 +785,8 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
                     let ro = rep_off[id] as usize;
                     let rl = rep_len[id] as usize;
                     if slice_eq(sl, &old_buf[ro..ro + rl]) {
-                        old_cnt[id] += 1;
-                        assigned = id as u32;
+                        old_cnt[id] = old_cnt[id].saturating_add(1);
+                        assigned = id as u16;
                         break;
                     }
                 }
@@ -852,16 +801,16 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
             let sl = &new_buf[s_off..e_off];
             let h = hash_bytes(sl);
             let mut slot = (h as usize) & HT_MASK;
-            let mut found = u32::MAX;
+            let mut found = u16::MAX;
             while ht_stamp[slot] == gen {
                 if ht_hash[slot] == h {
                     let id = ht_id[slot] as usize;
                     let ro = rep_off[id] as usize;
                     let rl = rep_len[id] as usize;
                     if slice_eq(sl, &old_buf[ro..ro + rl]) {
-                        new_cnt[id] += 1;
-                        new_pos1[id] = j as u32;
-                        found = id as u32;
+                        new_cnt[id] = new_cnt[id].saturating_add(1);
+                        new_pos1[id] = j as u16;
+                        found = id as u16;
                         break;
                     }
                 }
@@ -876,21 +825,20 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
                 old_id[i] = 0;
             }
         }
-        // Guard sentinels for 2-element u64 snake reads
-        old_id[n_mid] = 0;
-        old_id[n_mid + 1] = 0;
-        new_id[m_mid] = u32::MAX;
-        new_id[m_mid + 1] = u32::MAX;
+        for pad in 0..4 {
+            old_id[n_mid + pad] = 0;
+            new_id[m_mid + pad] = u16::MAX;
+        }
 
         let p_old = &mut *(&raw mut P_OLD);
         let p_new = &mut *(&raw mut P_NEW);
         p_old[n_mid] = 0;
         for i in (0..n_mid).rev() {
-            p_old[i] = p_old[i + 1] + (old_id[i] == 0) as u32;
+            p_old[i] = p_old[i + 1] + (old_id[i] == 0) as u16;
         }
         p_new[m_mid] = 0;
         for j in (0..m_mid).rev() {
-            p_new[j] = p_new[j + 1] + (new_id[j] == u32::MAX) as u32;
+            p_new[j] = p_new[j + 1] + (new_id[j] == u16::MAX) as u16;
         }
 
         if !solve_all_segments(n_mid, m_mid, &mut n_runs) {
@@ -898,11 +846,10 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
         }
     }
 
-    if suffix > 0 {
-        push_run(run_kind, run_cnt, &mut n_runs, 0, suffix as u32);
+    if suffix > 0 && !push_run(run_kind, run_cnt, &mut n_runs, 0, suffix as u16) {
+        return u32::MAX;
     }
 
-    // Build change runs (exact match to makefun-diff lines 145-170)
     let chg_o = &mut *(&raw mut CHG_O);
     let chg_p = &mut *(&raw mut CHG_P);
     let chg_dels = &mut *(&raw mut CHG_DELS);
@@ -925,24 +872,26 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
             || (chg_o[n_chg - 1] as usize) + (chg_dels[n_chg - 1] as usize) != o
             || (chg_p[n_chg - 1] as usize) + (chg_ins[n_chg - 1] as usize) != p
         {
-            chg_o[n_chg] = o as u32;
-            chg_p[n_chg] = p as u32;
+            if n_chg >= 8190 {
+                return u32::MAX;
+            }
+            chg_o[n_chg] = o as u16;
+            chg_p[n_chg] = p as u16;
             chg_dels[n_chg] = 0;
             chg_ins[n_chg] = 0;
             n_chg += 1;
         }
         if rk == 1 {
-            chg_dels[n_chg - 1] += rc as u32;
+            chg_dels[n_chg - 1] += rc as u16;
             o += rc;
             deleted += rc;
         } else {
-            chg_ins[n_chg - 1] += rc as u32;
+            chg_ins[n_chg - 1] += rc as u16;
             p += rc;
             inserted += rc;
         }
     }
 
-    // Group hunks (change runs <= 2 * CONTEXT kept lines apart share a hunk)
     let hunk_start = &mut *(&raw mut HUNK_START);
     let mut n_hunks = 0usize;
     for i in 0..n_chg {
@@ -950,16 +899,17 @@ pub unsafe extern "C" fn diff_ascii(old_len: usize, new_len: usize) -> u32 {
             hunk_start[0] = 0;
             n_hunks = 1;
         } else {
-            let prev_end_o = (chg_o[i - 1] + chg_dels[i - 1]) as usize;
+            let prev_end_o = (chg_o[i - 1] as usize) + (chg_dels[i - 1] as usize);
             if (chg_o[i] as usize) - prev_end_o > 2 * CONTEXT {
-                hunk_start[n_hunks] = i as u32;
+                hunk_start[n_hunks] = i as u16;
                 n_hunks += 1;
             }
         }
     }
-    hunk_start[n_hunks] = n_chg as u32;
+    hunk_start[n_hunks] = n_chg as u16;
 
-    // Format header + hunks directly into OUT_BUF
+    // Now format patch into the ALREADY-HOT ARENA!
+    let out = core::slice::from_raw_parts_mut((&raw mut ARENA.0) as *mut u8, MAX_OUT);
     let hdr = b"makefun-diff/1 old=";
     out[..hdr.len()].copy_from_slice(hdr);
     let mut at = hdr.len();
