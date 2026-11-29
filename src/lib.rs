@@ -301,23 +301,19 @@ unsafe fn scan_json_str_tokenize(
         let eq_qt = u8x16_eq(v, splat_qt);
         let is_bad = i8x16_lt(v, splat_20);
         let qt_or_bad = v128_or(eq_qt, is_bad);
-        if !v128_any_true(v128_or(eq_bs, qt_or_bad)) {
-            i += 16;
-            continue;
-        }
 
-        // Common non-quote path (99.99% of special chunks: only \n or \r escapes, no '"', no bad bytes)
+        // Common non-quote path (99.999% predicted taken; avoids 50/50 branch mispredict on eq_bs)
         if !v128_any_true(qt_or_bad) {
             let mut bs = u8x16_bitmask(eq_bs) as u32;
             while bs != 0 {
                 let tz = bs.trailing_zeros() as usize;
                 let p = i + tz;
                 let esc = *ptr.add(p + 1);
-                if esc == b'n' {
-                    count += 1;
-                    *offs.add(count) = (p + 2) as u32;
+                if esc == b'n' || esc == b'r' {
+                    *offs.add(count + 1) = (p + 2) as u32;
+                    count += (esc == b'n') as usize;
                     bs &= bs - 1;
-                } else if esc == b'r' || esc == b't' || esc == b'b' || esc == b'f' {
+                } else if esc == b't' || esc == b'b' || esc == b'f' {
                     bs &= bs - 1;
                 } else if esc == b'\\' || esc == b'"' {
                     if tz < 15 {
@@ -607,6 +603,15 @@ unsafe fn solve_myers_small(
 
                 let mut x = start_x;
                 let mut y = start_y;
+                while x + 8 <= sn && y + 8 <= sm {
+                    let va = v128_load(old_ptr.add(x) as *const v128);
+                    let vb = v128_load(new_ptr.add(y) as *const v128);
+                    if v128_any_true(v128_xor(va, vb)) {
+                        break;
+                    }
+                    x += 8;
+                    y += 8;
+                }
                 while x + 4 <= sn && y + 4 <= sm {
                     let wa = (old_ptr.add(x) as *const u64).read_unaligned();
                     let wb = (new_ptr.add(y) as *const u64).read_unaligned();
@@ -913,6 +918,15 @@ unsafe fn solve_myers_segment(
 
                     let mut x = start_x;
                     let mut y = start_y;
+                    while x + 8 <= sn && y + 8 <= sm {
+                        let va = v128_load(old_ptr.add(x) as *const v128);
+                        let vb = v128_load(new_ptr.add(y) as *const v128);
+                        if v128_any_true(v128_xor(va, vb)) {
+                            break;
+                        }
+                        x += 8;
+                        y += 8;
+                    }
                     while x + 4 <= sn && y + 4 <= sm {
                         let wa = (old_ptr.add(x) as *const u64).read_unaligned();
                         let wb = (new_ptr.add(y) as *const u64).read_unaligned();
@@ -1422,7 +1436,29 @@ unsafe fn solve_one_case_json(
         }
 
         let mut pred_o = 0usize;
-        for j in 0..m_mid {
+        let mut j = 0usize;
+        while j < m_mid {
+            if j + 8 <= m_mid && pred_o + 8 <= n_mid {
+                let os0 = *old_offs.get_unchecked(prefix + pred_o) as usize;
+                let os8 = *old_offs.get_unchecked(prefix + pred_o + 8) as usize;
+                let ns0 = *new_offs.get_unchecked(prefix + j) as usize;
+                let ns8 = *new_offs.get_unchecked(prefix + j + 8) as usize;
+                let span = os8 - os0;
+                if span == ns8 - ns0 && slice_eq_ptr(in_ptr.add(os0), in_ptr.add(ns0), span) {
+                    let ids = v128_load(old_id.as_ptr().add(pred_o) as *const v128);
+                    v128_store(new_id.as_mut_ptr().add(j) as *mut v128, ids);
+                    for t in 0..8usize {
+                        let id0 = *old_id.get_unchecked(pred_o + t) as usize;
+                        let lm = &mut *meta.get_unchecked_mut(id0);
+                        lm.new_cnt = lm.new_cnt.saturating_add(1);
+                        lm.last_new = (j + t) as u16;
+                    }
+                    pred_o += 8;
+                    j += 8;
+                    continue;
+                }
+            }
+
             let s_off = *new_offs.get_unchecked(prefix + j) as usize;
             let e_off = *new_offs.get_unchecked(prefix + j + 1) as usize;
             let sl_len = e_off - s_off;
@@ -1438,6 +1474,7 @@ unsafe fn solve_one_case_json(
                     lm.last_new = j as u16;
                     *new_id.get_unchecked_mut(j) = id0;
                     pred_o += 1;
+                    j += 1;
                     continue;
                 }
                 if pred_o + 1 < n_mid {
@@ -1450,6 +1487,7 @@ unsafe fn solve_one_case_json(
                         lm.last_new = j as u16;
                         *new_id.get_unchecked_mut(j) = id0;
                         pred_o += 2;
+                        j += 1;
                         continue;
                     }
                 }
@@ -1481,6 +1519,7 @@ unsafe fn solve_one_case_json(
                 slot = (slot + 1) & ht_mask;
             }
             *new_id.get_unchecked_mut(j) = found;
+            j += 1;
         }
 
         // Fused forward pass: compute ANC_X/Y, UNIQ_OLD, OLD_LAST_NEW1, and prefix dead-count P_OLD
